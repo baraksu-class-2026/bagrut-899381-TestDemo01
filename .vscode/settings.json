@@ -1,0 +1,12 @@
+{
+  "java.configuration.updateBuildConfiguration": "disabled",
+  "java.debug.settings.onBuildFailureProceed": true,
+  "java.format.settings.url": ".vscode/eclipse-formatter.xml",
+  "java.format.settings.profile": "GoogleStyle",
+  "[java]": {
+    "editor.tabSize": 2,
+    "editor.insertSpaces": true,
+    "editor.formatOnSave": true,
+    "editor.defaultFormatter": "redhat.java"
+  }
+}

@@ -1,0 +1,319 @@
+﻿name: CI\CD 106
+on:
+  push:
+    branches: ["main", "testSolution", "testSolutionJunit4"]
+  pull_request:
+    branches: ["main", "testSolution", "testSolutionJunit4"]
+    types: [opened, synchronize]
+  workflow_call:
+permissions:
+  checks: write
+  actions: write
+  contents: write
+  pull-requests: write
+  pages: write
+  id-token: write
+jobs:
+  run-autograding-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    if: github.actor != 'github-classroom[bot]' && (github.event_name != 'push' || github.event.pull_request == null)
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Get Latest SHA
+        id: get_sha
+        run: |
+          LATEST_SHA=$(git log -1 --format="%H" --all -- . ':(glob)**/*.java' ':(exclude)**/*Tester.java' 2>/dev/null || git rev-parse HEAD)
+          echo "sha=$LATEST_SHA" >> $GITHUB_OUTPUT
+          echo "Latest SHA: $LATEST_SHA"
+      - name: Configure Git merge strategy
+        run: |
+          git config --global merge.ours.driver true
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+      - name: Install reviewdog
+        uses: reviewdog/action-setup@v1
+      - name: Clean badges
+        run: |
+          echo "" > .github/badges/grade.md
+          echo "" > .github/badges/test_report.md
+          echo "" > .github/badges/review.md
+          echo "" > .github/badges/gemini_review.md
+          echo "" > README.md
+
+      - name: Build with Maven
+        id: build
+        if: always()
+        run: mvn -B package checkstyle:check --file pom.xml
+
+      - name: Report with reviewdog
+        if: always()
+        id: reviewdog
+        run: |
+          reviewdog -name="checkstyle" \
+            -reporter=github-check \
+            -filter-mode=nofilter \
+            -level=error \
+            -fail-level=any \
+            -f=checkstyle < target/checkstyle-result.xml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ steps.get_sha.outputs.sha }}
+
+      - name: Calculate Grade
+        if: always()
+        id: grade
+        run: |
+          # Parse test results from Maven Surefire XML reports
+          if [ -d "target/surefire-reports" ]; then
+            TESTS=$(grep -r "tests=" target/surefire-reports/TEST-*.xml | sed -n 's/.*tests="\([0-9]*\)".*/\1/p' | awk '{s+=$1} END {print s}')
+            FAILURES=$(grep -r "failures=" target/surefire-reports/TEST-*.xml | sed -n 's/.*failures="\([0-9]*\)".*/\1/p' | awk '{s+=$1} END {print s}')
+            ERRORS=$(grep -r "errors=" target/surefire-reports/TEST-*.xml | sed -n 's/.*errors="\([0-9]*\)".*/\1/p' | awk '{s+=$1} END {print s}')
+            SKIPPED=$(grep -r "skipped=" target/surefire-reports/TEST-*.xml | sed -n 's/.*skipped="\([0-9]*\)".*/\1/p' | awk '{s+=$1} END {print s}')
+            
+            # Default to 0 if values are empty
+            TESTS=${TESTS:-0}
+            FAILURES=${FAILURES:-0}
+            ERRORS=${ERRORS:-0}
+            SKIPPED=${SKIPPED:-0}
+            
+            # Calculate passed tests
+            PASSED=$((TESTS - FAILURES - ERRORS - SKIPPED))
+            
+            # Calculate grade (percentage)
+            if [ $TESTS -gt 0 ]; then
+              GRADE=$((PASSED * 100 / TESTS))
+
+              if [ "${{ steps.build.outcome }}" = "failure" ]; then
+                GRADE=$((GRADE - 25))
+              fi
+              
+              # Ensure grade doesn't go below 0
+              if [ $GRADE -lt 0 ]; then
+                GRADE=0
+              fi
+              
+            else
+              GRADE=0
+            fi
+            
+            echo "Total Tests: $TESTS"
+            echo "Passed: $PASSED"
+            echo "Failed: $FAILURES"
+            echo "Errors: $ERRORS"
+            echo "Skipped: $SKIPPED"
+            echo "Grade: ${GRADE}%"
+            
+            # Set outputs for other steps
+            echo "tests=$TESTS" >> $GITHUB_OUTPUT
+            echo "passed=$PASSED" >> $GITHUB_OUTPUT
+            echo "failed=$FAILURES" >> $GITHUB_OUTPUT
+            echo "errors=$ERRORS" >> $GITHUB_OUTPUT
+            echo "skipped=$SKIPPED" >> $GITHUB_OUTPUT
+            echo "grade=$GRADE" >> $GITHUB_OUTPUT
+          else
+            echo "No test results found"
+            echo "tests=0" >> $GITHUB_OUTPUT
+            echo "passed=0" >> $GITHUB_OUTPUT
+            echo "failed=0" >> $GITHUB_OUTPUT
+            echo "errors=0" >> $GITHUB_OUTPUT
+            echo "skipped=0" >> $GITHUB_OUTPUT
+            echo "grade=0" >> $GITHUB_OUTPUT
+          fi
+      - name: Create Grade Badge
+        if: always()
+        run: |
+          mkdir -p .github/badges
+          GRADE="${{ steps.grade.outputs.grade }}"
+          if [ $GRADE -ge 90 ]; then
+            COLOR="brightgreen"
+          elif [ $GRADE -ge 70 ]; then
+            COLOR="green"
+          elif [ $GRADE -ge 50 ]; then
+            COLOR="yellow"
+          else
+            COLOR="red"
+          fi
+          # Create badge with link to GitHub Actions run
+          REPO_NAME="${{ github.event.repository.name }}"
+          OWNER="${{ github.repository_owner }}"
+          RUN_ID="${{ github.run_id }}"
+          TEST_REPORT_URL="https://github.com/${OWNER}/${REPO_NAME}/actions/runs/${RUN_ID}"
+          echo "[![Grade](https://img.shields.io/badge/Grade-${GRADE}%25-${COLOR})](${TEST_REPORT_URL})" > .github/badges/grade.md
+          echo "[📊 View Test Reports](${TEST_REPORT_URL})" > .github/badges/test_report.md
+      - name: Publish Test Report
+        uses: dorny/test-reporter@v3
+        if: always()
+        with:
+          name: Maven Test Results
+          path: target/surefire-reports/*.xml
+          reporter: java-junit
+          fail-on-error: false
+      # Collect all Java files (excluding *Tester.java)
+      - name: Collect Java files
+        if: always()
+        run: |
+          find . -name "*.java" ! -name "*Tester.java" -type f > java_files.txt
+      # Run AI Review with ChatGPT
+      - name: AI Review with ChatGPT
+        if: always() && steps.grade.outputs.grade == 100 && steps.build.outcome == 'success'
+        id: ai_review
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BASE_GRADE: ${{ steps.grade.outputs.grade }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          RUN_ID: ${{ github.run_id }}
+        run: bash .github/scripts/ai_review.sh
+      - name: Calculate Final Grade
+        if: always()
+        id: final_grade
+        run: |
+          BASE_GRADE="${{ steps.grade.outputs.grade }}"
+          MAX_AI_PENALTY=30
+
+          # Reads "RECOMMENDED_PENALTY: N" (last occurrence) from an AI review file; empty if missing
+          read_recommendation() {
+            [ -f "$1" ] || return 0
+            grep -oE 'RECOMMENDED_PENALTY:[[:space:]]*[0-9]+' "$1" | tail -1 | grep -oE '[0-9]+$' || true
+          }
+
+          CHATGPT_RECOMMENDED=$(read_recommendation .github/badges/review.md)
+          GEMINI_RECOMMENDED=$(read_recommendation .github/badges/gemini_review.md)
+          UNAVAILABLE_PENALTY="${{ steps.ai_review.outputs.ai_unavailable_penalty || '0' }}"
+
+          if [ -n "$CHATGPT_RECOMMENDED" ] || [ -n "$GEMINI_RECOMMENDED" ]; then
+            # Apply the stricter recommendation of the two AIs
+            C=${CHATGPT_RECOMMENDED:-0}
+            G=${GEMINI_RECOMMENDED:-0}
+            AI_PENALTY=$(( C > G ? C : G ))
+            SOURCE="AI recommendation (ChatGPT=${CHATGPT_RECOMMENDED:-n/a}, Gemini=${GEMINI_RECOMMENDED:-n/a})"
+          else
+            # Fallback: marker-based penalties from ai_review.sh (0 if the step was skipped)
+            DUPLICATE_PENALTY="${{ steps.ai_review.outputs.duplicate_code_penalty || '0' }}"
+            MAGIC_PENALTY="${{ steps.ai_review.outputs.magic_numbers_penalty || '0' }}"
+            PATTERN_PENALTY="${{ steps.ai_review.outputs.required_pattern_penalty || '0' }}"
+            AI_PENALTY=$((DUPLICATE_PENALTY + MAGIC_PENALTY + PATTERN_PENALTY))
+            SOURCE="markers (Duplicate=${DUPLICATE_PENALTY}, Magic=${MAGIC_PENALTY}, Pattern=${PATTERN_PENALTY})"
+          fi
+
+          if [ $AI_PENALTY -gt $MAX_AI_PENALTY ]; then
+            AI_PENALTY=$MAX_AI_PENALTY
+          fi
+
+          TOTAL_PENALTY=$((AI_PENALTY + UNAVAILABLE_PENALTY))
+
+          FINAL_GRADE=$((BASE_GRADE - TOTAL_PENALTY))
+          if [ $FINAL_GRADE -lt 0 ]; then
+            FINAL_GRADE=0
+          fi
+
+          echo "=== Combined AI Grade Calculation ==="
+          echo "Base Grade: ${BASE_GRADE}%"
+          echo "Penalty source: ${SOURCE}"
+          echo "AI Penalty: -${AI_PENALTY} (max ${MAX_AI_PENALTY}), Unavailable: -${UNAVAILABLE_PENALTY}"
+          echo "Total Penalty: -${TOTAL_PENALTY}"
+          echo "Final Grade: ${FINAL_GRADE}%"
+
+          echo "final_grade=$FINAL_GRADE" >> $GITHUB_OUTPUT
+          echo "total_penalty=$TOTAL_PENALTY" >> $GITHUB_OUTPUT
+
+          if [ $TOTAL_PENALTY -gt 0 ]; then
+            ORIGINAL_GRADE="${{ steps.grade.outputs.grade }}"
+            ADJUSTED_GRADE=$((ORIGINAL_GRADE - TOTAL_PENALTY))
+            
+            # Ensure grade doesn't go below 0
+            if [ $ADJUSTED_GRADE -lt 0 ]; then
+              ADJUSTED_GRADE=0
+            fi
+            
+            # Determine color for adjusted grade
+            if [ $ADJUSTED_GRADE -ge 90 ]; then
+              COLOR="brightgreen"
+            elif [ $ADJUSTED_GRADE -ge 70 ]; then
+              COLOR="green"
+            elif [ $ADJUSTED_GRADE -ge 50 ]; then
+              COLOR="yellow"
+            else
+              COLOR="red"
+            fi
+            
+            # Update grade badge with adjusted grade
+            REPO_NAME="${{ github.event.repository.name }}"
+            OWNER="${{ github.repository_owner }}"
+            RUN_ID="${{ github.run_id }}"
+            TEST_REPORT_URL="https://github.com/${OWNER}/${REPO_NAME}/actions/runs/${RUN_ID}"
+            echo "[![Grade](https://img.shields.io/badge/Grade-${ADJUSTED_GRADE}%25-${COLOR})](${TEST_REPORT_URL}) *(Original: ${ORIGINAL_GRADE}%, Penalties: -${TOTAL_PENALTY})*" > .github/badges/grade.md
+            
+            # Set output for adjusted grade
+            echo "adjusted_grade=$ADJUSTED_GRADE" >> $GITHUB_OUTPUT
+          else
+            # No penalties, adjusted grade equals original grade
+            echo "adjusted_grade=${{ steps.grade.outputs.grade }}" >> $GITHUB_OUTPUT
+          fi
+      # Update README with all badge contents (last step)
+      - name: Update README with Badge
+        if: always()
+        run: |
+          # Read the badge files content
+          GRADE_CONTENT=$(cat .github/badges/grade.md)
+          TEST_REPORT_CONTENT=$(cat .github/badges/test_report.md)
+          REVIEW_CONTENT=$(cat .github/badges/review.md)
+          GEMINI_REVIEW_CONTENT=$(cat .github/badges/gemini_review.md)
+
+          # Create README with injected content
+          cat > README.md << 'EOFMARKER'
+          ## Grade
+
+          EOFMARKER
+          echo "$GRADE_CONTENT" >> README.md
+
+          # Add Checkstyle status if it failed
+          if [ "${{ steps.build.outcome }}" = "failure" ]; then
+            REPO_NAME="${{ github.event.repository.name }}"
+            OWNER="${{ github.repository_owner }}"
+            RUN_ID="${{ github.run_id }}"
+            CHECKSTYLE_REPORT_URL="https://github.com/${OWNER}/${REPO_NAME}/actions/runs/${RUN_ID}"
+            cat >> README.md << 'EOFMARKER2'
+
+          ## Build with Maven
+
+          EOFMARKER2
+            echo "❌ **Build Failed** - [View Action](${CHECKSTYLE_REPORT_URL})" >> README.md
+          fi
+
+          cat >> README.md << 'EOFMARKER'
+
+          EOFMARKER
+          echo "$REVIEW_CONTENT" >> README.md
+          echo "$GEMINI_REVIEW_CONTENT" >> README.md
+      # Commit and push all changes (final step)
+      - name: Commit and Push All Changes
+        if: always()
+        run: |
+          # Configure git
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Pull latest changes BEFORE staging to avoid conflicts
+          git pull --rebase origin ${{ github.ref_name }} || echo "Already up to date"
+
+          # Stage all changed files
+          git add README.md .github/badges/grade.md .github/badges/test_report.md .github/badges/review.md .github/badges/gemini_review.md
+
+          # Commit all changes
+          git commit -m "Update README and badges [skip ci]" || echo "No changes to commit"
+
+          # Push changes
+          git push || echo "Nothing to push"
